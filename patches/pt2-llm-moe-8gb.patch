@@ -1,0 +1,627 @@
+diff --git a/prepare_data.py b/prepare_data.py
+index 4565924..a366139 100644
+--- a/prepare_data.py
++++ b/prepare_data.py
+@@ -27,8 +27,8 @@ def _save(ds, path):
+ 
+ 
+ def prepare_wikitext(data_root):
+-    train = load_dataset("wikitext", "wikitext-2-raw-v1", split="train")
+-    test = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
++    train = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="train")
++    test = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
+     _save(train, os.path.join(data_root, "wikitext", "traindata"))
+     _save(test, os.path.join(data_root, "wikitext", "testdata"))
+ 
+diff --git a/pt2_llm/data.py b/pt2_llm/data.py
+index 2fad5f3..f218115 100644
+--- a/pt2_llm/data.py
++++ b/pt2_llm/data.py
+@@ -21,21 +21,13 @@ def set_seed(seed):
+ Generate tokenizer and return it to preload datasets by converting them to embedded vectors instead of natural words
+ '''
+ def get_tokenizer(model):
+-    if "llama" in model.lower():
+-        if '3' in model:
+-            tokenizer = AutoTokenizer.from_pretrained(model, use_fast=False)
+-        else:
+-            tokenizer = LlamaTokenizer.from_pretrained(model, use_fast=False)
+-        # fix for transformer 4.28.0.dev0 compatibility
+-        if tokenizer.bos_token_id != 1 or tokenizer.eos_token_id != 2:
+-            try:
+-                tokenizer.bos_token_id = 1
+-                tokenizer.eos_token_id = 2
+-            except AttributeError:
+-                pass
+-    else:
+-        tokenizer = AutoTokenizer.from_pretrained(model, use_fast=False)
+-    return tokenizer
++    # Llama-3-family (incl. DeepSeek-R1-Distill-Llama) uses a tiktoken-style fast
++    # tokenizer; there is no sentencepiece model, and forcing bos=1/eos=2 would be
++    # wrong. The legacy LlamaTokenizer path only applies to Llama-1/2 era models.
++    try:
++        return AutoTokenizer.from_pretrained(model)
++    except Exception:
++        return LlamaTokenizer.from_pretrained(model, use_fast=False)
+ 
+ def get_wikitext2(nsamples, seed, seqlen, model, tokenizer):
+     
+@@ -125,7 +117,8 @@ def get_c4(nsamples, seed, seqlen, model, tokenizer):
+     return trainloader, valenc
+ 
+ def get_loaders(name, nsamples=128, seed=0, seqlen=2048, model=''):
+-    cache_file=f'cache/{name}_{nsamples}_{seed}_{seqlen}_{model}.pt'
++    model_slug = str(model).replace(':', '').replace('/', '_').replace('\\', '_')
++    cache_file = f'cache/{name}_{nsamples}_{seed}_{seqlen}_{model_slug}.pt'
+     try:
+         return torch.load(cache_file)
+     except:
+diff --git a/pt2_llm/eval_ppl.py b/pt2_llm/eval_ppl.py
+index 0459ec0..39fc116 100644
+--- a/pt2_llm/eval_ppl.py
++++ b/pt2_llm/eval_ppl.py
+@@ -25,8 +25,9 @@ def llama_eval(model, testenc, dev,  dataset: str, log_wandb: bool = False, ppl_
+     layers[0] = layers[0].to(dev)
+ 
+     dtype = next(iter(model.parameters())).dtype
++    # CPU-hosted buffers (70B: ~4.6GB each); per-sample slices go to GPU below
+     inps = torch.zeros(
+-        (nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device=dev
++        (nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device="cpu"
+     )
+     cache = {"i": 0, "attention_mask": None}
+ 
+@@ -36,7 +37,7 @@ def llama_eval(model, testenc, dev,  dataset: str, log_wandb: bool = False, ppl_
+             self.module = module
+ 
+         def forward(self, inp, **kwargs):
+-            inps[cache["i"]] = inp
++            inps[cache["i"]] = inp.cpu()
+             cache["i"] += 1
+             cache["attention_mask"] = kwargs["attention_mask"]
+             # cache["position_embeddings"] = kwargs["position_embeddings"]
+@@ -67,7 +68,7 @@ def llama_eval(model, testenc, dev,  dataset: str, log_wandb: bool = False, ppl_
+         layer = layers[i].to(dev)
+ 
+         for j in range(nsamples):
+-            outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attention_mask, position_embeddings=position_embeddings)[0]
++            outs[j] = layer(inps[j].unsqueeze(0).to(dev), attention_mask=attention_mask, position_embeddings=position_embeddings)[0].cpu()
+         layers[i] = layer.cpu()
+         del layer
+         torch.cuda.empty_cache()
+@@ -80,7 +81,7 @@ def llama_eval(model, testenc, dev,  dataset: str, log_wandb: bool = False, ppl_
+     testenc = testenc.to(dev)
+     nlls = []
+     for i in range(nsamples):
+-        hidden_states = inps[i].unsqueeze(0)
++        hidden_states = inps[i].unsqueeze(0).to(dev)
+         if model.model.norm is not None:
+             hidden_states = model.model.norm(hidden_states)
+         lm_logits = model.lm_head(hidden_states)
+@@ -118,7 +119,7 @@ def qwen_eval(model, testenc, dev,  dataset: str, log_wandb: bool = False, ppl_s
+ 
+     dtype = next(iter(model.parameters())).dtype
+     inps = torch.zeros(
+-        (nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device=dev
++        (nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device="cpu"
+     )
+     cache = {"i": 0, "attention_mask": None}
+ 
+@@ -128,13 +129,13 @@ def qwen_eval(model, testenc, dev,  dataset: str, log_wandb: bool = False, ppl_s
+             self.module = module
+             self.attention_type = attention_type
+         def forward(self, inp, **kwargs):
+-            inps[cache["i"]] = inp
++            inps[cache["i"]] = inp.cpu()
+             cache["i"] += 1
+             cache["attention_mask"] = kwargs["attention_mask"]
+             cache["position_embeddings"] = kwargs.get("position_embeddings", None)
+             raise ValueError
+ 
+-    layers[0] = Catcher(layers[0], layers[0].attention_type)
++    layers[0] = Catcher(layers[0], getattr(layers[0], "attention_type", None))
+     for i in range(nsamples):
+         batch = testenc[:, (i * model.seqlen) : ((i + 1) * model.seqlen)].to(dev)
+         try:
+@@ -158,7 +159,7 @@ def qwen_eval(model, testenc, dev,  dataset: str, log_wandb: bool = False, ppl_s
+         layer = layers[i].to(dev)
+ 
+         for j in range(nsamples):
+-            outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attention_mask, position_embeddings=position_embeddings)[0]
++            outs[j] = layer(inps[j].unsqueeze(0).to(dev), attention_mask=attention_mask, position_embeddings=position_embeddings)[0].cpu()
+         layers[i] = layer.cpu()
+         del layer
+         torch.cuda.empty_cache()
+@@ -171,7 +172,7 @@ def qwen_eval(model, testenc, dev,  dataset: str, log_wandb: bool = False, ppl_s
+     testenc = testenc.to(dev)
+     nlls = []
+     for i in range(nsamples):
+-        hidden_states = inps[i].unsqueeze(0)
++        hidden_states = inps[i].unsqueeze(0).to(dev)
+         if model.model.norm is not None:
+             hidden_states = model.model.norm(hidden_states)
+         lm_logits = model.lm_head(hidden_states)
+diff --git a/pt2_llm/gptq.py b/pt2_llm/gptq.py
+index 0950922..6cbe6cd 100644
+--- a/pt2_llm/gptq.py
++++ b/pt2_llm/gptq.py
+@@ -19,7 +19,7 @@ from collections import defaultdict
+ import random
+ logger = logging.getLogger()
+ 
+-DEBUG = True
++DEBUG = False   # True keeps last-batch activations alive on GPU; off for 8GB cards
+ 
+ torch.backends.cuda.matmul.allow_tf32 = False
+ torch.backends.cudnn.allow_tf32 = False
+@@ -157,9 +157,10 @@ class GPTQ:
+         self.braq_quantizer = braq_quantizer
+         self.salient_metric = salient_metric  # "magnitude" or "hessian"
+         self.disable_gptq = disable_gptq
+-        self.gptaq = gptaq
+-        self.inp = []
+-        self.fp_inp1 = []
++        # gptaq's dXXT is a second [cols, cols] fp32 matrix; for the 70B
++        # down_proj (28672 cols) that is 3.3GB on top of H's 3.3GB — over the
++        # 8GB budget. Disable the correction term for very wide linears only.
++        self.gptaq = gptaq and (self.columns <= 16384)
+         if self.gptaq:
+             self.dXXT = torch.zeros((self.columns, self.columns), device=self.dev)
+             self.fp_inp = []
+@@ -177,10 +178,10 @@ class GPTQ:
+ 
+         if len(inp.shape) == 2:
+             inp = inp.unsqueeze(0)
+-            
+-        # if self.method in {'arb-x', 'ternary-x', 'ternary-x-new', 'ternary-x-new-plus1', 'ternary-x-new-plus2', 'ternary-x-new-count', 'ternary-x-new-salience', 'ternary-x-gptaq', 'ternary-x-rc'}:
+-        self.inp.append(inp)
+-        self.fp_inp1.append(self.fp_inp[0].t().unsqueeze(0))
++
++        # 8GB adaptation: calibration inputs are NOT stored (at 70B dims the
++        # stored list reaches 15GB for down_proj). The per-block Gram matrix S
++        # is recovered in fasterquant from the undamped Hessian: S = G_block/2.
+         tmp = inp.shape[0]
+         if isinstance(self.layer, nn.Linear) or isinstance(
+             self.layer, transformers.Conv1D
+@@ -203,9 +204,11 @@ class GPTQ:
+         inp = math.sqrt(2 / self.nsamples) * inp.float()
+         self.H += inp.matmul(inp.t())
+         if self.gptaq:
+-            dX = self.fp_inp[0].float() * math.sqrt(2 / self.nsamples) - inp
+-            self.dXXT += dX.matmul(inp.t()) 
+-            del self.fp_inp[0]
++            # fp cache now lives on CPU; bring this batch's slice to GPU
++            fp0 = self.fp_inp[0].to(inp.device)
++            dX = fp0.float() * math.sqrt(2 / self.nsamples) - inp
++            self.dXXT += dX.matmul(inp.t())
++            del self.fp_inp[0], fp0
+ 
+     def fasterquant(self,
+                     blocksize=128, 
+@@ -229,16 +232,17 @@ class GPTQ:
+         T = torch.zeros_like(W)
+         H = self.H
+         del self.H
++        # Undamped Gram copy: per-block S below equals G_block / 2 (H is
++        # accumulated as (2/n)*sum(X X^T); S was mean over samples of the same
++        # products). Cloned before the dead-column fix and damping.
++        G = H.clone()
+         dead = torch.diag(H) == 0
+         H[dead, dead] = 1
+         W[:, dead] = 0
+-        
++
+         if self.gptaq:
+             self.dXXT[:, dead] = 0
+ 
+-        self.inp = torch.concat(self.inp)
+-        self.fp_inp1 = torch.concat(self.fp_inp1)
+-
+         if self.reorder:
+             # hessian
+             perm = torch.argsort(torch.diag(H), descending=True)
+@@ -259,9 +263,10 @@ class GPTQ:
+   
+             W = W[:, perm]
+             H = H[perm][:, perm]
+-            self.dXXT = self.dXXT[perm][:, perm]
++            G = G[perm][:, perm]
++            if self.gptaq:
++                self.dXXT = self.dXXT[perm][:, perm]
+             invperm = torch.argsort(perm)
+-            self.inp = self.inp[:, :, perm]
+ 
+         Losses = torch.zeros(self.rows, device=self.dev)
+         Q = torch.zeros_like(W)
+@@ -286,7 +291,7 @@ class GPTQ:
+             st = col_st
+             ed = col_ed
+ 
+-            S = torch.matmul(self.inp[:, :, st:ed].to(torch.float32).transpose(1, 2), self.inp[:, :, st:ed].to(torch.float32)).mean(dim=0)
++            S = (G[st:ed, st:ed] / 2.0).to(torch.float32)
+             S1 = None
+             S2 = None
+ 
+@@ -406,7 +411,7 @@ class GPTQ:
+         
+         if not self.disable_gptq:
+             del W1, Q1, W, Err1, Losses1, Hinv1, W_ori, mse_loss, x_loss
+-        del H, Hinv, self.inp, S
++        del H, Hinv, G, S
+         torch.cuda.empty_cache()
+         return {"error": torch.sum(Losses).item()}
+ 
+diff --git a/pt2_llm/gptq_ssr.py b/pt2_llm/gptq_ssr.py
+index 356bc82..e5738bd 100644
+--- a/pt2_llm/gptq_ssr.py
++++ b/pt2_llm/gptq_ssr.py
+@@ -17,7 +17,7 @@ from collections import defaultdict
+ import random
+ logger = logging.getLogger()
+ 
+-DEBUG = True
++DEBUG = False   # True keeps last-batch activations alive on GPU; off for 8GB cards
+ 
+ torch.backends.cuda.matmul.allow_tf32 = False
+ torch.backends.cudnn.allow_tf32 = False
+@@ -196,9 +196,8 @@ class GPTQ_SSR:
+         self.braq_quantizer = braq_quantizer
+         self.salient_metric = salient_metric  # "magnitude" or "hessian"
+         self.disable_gptq = disable_gptq
+-        self.gptaq = gptaq
+-        self.inp = []
+-        self.fp_inp1 = []
++        # match gptq.py: no dXXT for very wide linears (8GB budget)
++        self.gptaq = gptaq and (self.columns <= 16384)
+         if self.gptaq:
+             self.dXXT = torch.zeros((self.columns, self.columns), device=self.dev)
+             self.fp_inp = []
+@@ -216,8 +215,8 @@ class GPTQ_SSR:
+ 
+         if len(inp.shape) == 2:
+             inp = inp.unsqueeze(0)
+-            
+-        self.inp.append(inp)
++
++        # 8GB adaptation: inputs not stored; S recovered from undamped Hessian.
+         tmp = inp.shape[0]
+         if isinstance(self.layer, nn.Linear) or isinstance(
+             self.layer, transformers.Conv1D
+@@ -233,9 +232,10 @@ class GPTQ_SSR:
+         inp = math.sqrt(2 / self.nsamples) * inp.float()
+         self.H += inp.matmul(inp.t())
+         if self.gptaq:
+-            dX = self.fp_inp[0].float() * math.sqrt(2 / self.nsamples) - inp
+-            self.dXXT += dX.matmul(inp.t()) 
+-            del self.fp_inp[0]
++            fp0 = self.fp_inp[0].to(inp.device)
++            dX = fp0.float() * math.sqrt(2 / self.nsamples) - inp
++            self.dXXT += dX.matmul(inp.t())
++            del self.fp_inp[0], fp0
+ 
+     def fasterquant(self,
+                     blocksize=128, 
+@@ -261,6 +261,8 @@ class GPTQ_SSR:
+         T = torch.zeros_like(W)
+         H = self.H
+         del self.H
++        # undamped Gram for S recovery (see gptq.py): S_block = G_block / 2
++        G = H.clone()
+         dead = torch.diag(H) == 0
+         H[dead, dead] = 1
+         W[:, dead] = 0
+@@ -268,8 +270,6 @@ class GPTQ_SSR:
+         if self.gptaq:
+             self.dXXT[:, dead] = 0
+ 
+-        self.inp = torch.concat(self.inp)
+-
+         Losses = torch.zeros(self.rows, device=self.dev)
+         Q = torch.zeros_like(W)
+         T = torch.zeros_like(W)
+@@ -301,10 +301,10 @@ class GPTQ_SSR:
+             
+             W = W[:, perm]
+             H_perm = H[perm][:, perm]
+-            dXXT_perm = self.dXXT[perm][:, perm]
++            if self.gptaq:
++                dXXT_perm = self.dXXT[perm][:, perm]
+             invperm = torch.argsort(perm)
+-            inp_perm = self.inp[:, :, perm]
+-            
++
+             damp = percdamp * torch.mean(torch.diag(H_perm))
+             diag = torch.arange(self.columns, device=self.dev)
+             H_perm[diag, diag] += damp
+@@ -312,11 +312,13 @@ class GPTQ_SSR:
+             H_perm = torch.cholesky_inverse(H_perm)
+             H_perm = torch.linalg.cholesky(H_perm, upper=True)
+             Hinv = H_perm
+-            
+-            P = alpha * ((dXXT_perm @ Hinv.T).triu_(diagonal=1)) @ Hinv
+ 
+-            S = torch.matmul(inp_perm[:, :, st:ed].to(torch.float32).transpose(1, 2), inp_perm[:, :, st:ed].to(torch.float32)).mean(dim=0)   # avoid overflow
+-            # S = torch.matmul(inp_perm[:, :, st:ed].to(torch.float32).transpose(1, 2), inp_perm[:, :, st:ed].to(torch.float32)).sum(dim=0)
++            if self.gptaq:
++                P = alpha * ((dXXT_perm @ Hinv.T).triu_(diagonal=1)) @ Hinv
++
++            # S over the current block's (permuted) columns, from undamped Gram
++            pb = perm[st:ed]
++            S = (G[pb][:, pb] / 2.0).to(torch.float32)
+ 
+             W1 = W[:, col_st:col_ed].clone()
+             Q1 = torch.zeros_like(W1)
+@@ -361,7 +363,7 @@ class GPTQ_SSR:
+         logger.debug(f"mse loss: {mse_loss.item():.6f}, x loss: {torch.sum(Losses).item():.6f}")
+         
+         del W1, Q1, W, Err1, Losses1, Hinv1, W_ori, mse_loss, x_loss
+-        del H, Hinv, self.inp, S
++        del H, Hinv, G, S
+         torch.cuda.empty_cache()
+         return {"error": torch.sum(Losses).item()}
+ 
+diff --git a/pt2_llm/model_utils.py b/pt2_llm/model_utils.py
+index 09598a5..47b971d 100644
+--- a/pt2_llm/model_utils.py
++++ b/pt2_llm/model_utils.py
+@@ -59,7 +59,9 @@ class FPInputsCache:
+         inp = inp[0].detach()
+         if len(inp.shape) == 3:
+             inp = inp.reshape((-1, inp.shape[-1]))
+-        self.fp_cache[name] += [inp.t()]
++        # Cache on CPU: at 70B dims the full-precision inputs for all hooked
++        # linears total tens of GB. Consumers move slices back to GPU per batch.
++        self.fp_cache[name] += [inp.t().cpu()]
+ 
+     def add_hook(self, full):
+         for name in self.names:
+diff --git a/pt2_llm/quantizer.py b/pt2_llm/quantizer.py
+index 8def783..8a304da 100644
+--- a/pt2_llm/quantizer.py
++++ b/pt2_llm/quantizer.py
+@@ -134,32 +134,14 @@ def atq(x, S=None, logger=None):
+     new_alpha_try = num_alpha / denom  # shape: (M,)
+     refine_mean_try = num_mu / denom        # shape: (M,)
+ 
+-    
+-    if torch.isnan(new_alpha_try).any() or torch.isnan(refine_mean_try).any():
+-        # print("NaN detected!")
+-        # print("new_alpha:", new_alpha)
+-        # print("refine_mean:", refine_mean)
+-        # print("a:", a)
+-        # print("b:", b)
+-        # print("bc (not directly used):", bc)
+-        # print("d:", d)
+-        # print("y1:", y1)
+-        # print("y2:", y2)
+-        # print("denom:", denom)
+-        # print("num_alpha:", num_alpha)
+-        # print("num_mu:", num_mu)
+-        # print("T:", T)
+-        # print("S:", S)
+-        # print("x:", x)
+-        # sys.exit("Exiting due to NaN in new_alpha or refine_mean.")
+-        sum_order_alternating = torch.zeros_like(x) + (new_alpha[:, None] * T + refine_mean[:, None])
+-        
+-    else:
+-        new_alpha = new_alpha_try
+-        refine_mean = refine_mean_try
+-        # T = update_ternary(new_matrix, new_alpha, refine_mean)
+-        sum_order_alternating = torch.zeros_like(x) + (new_alpha[:, None] * T + refine_mean[:, None])
+-        
++    # per-row fallback: degenerate rows (all-zero T -> denom 0) keep their ITF
++    # solution instead of poisoning the whole matrix with NaN
++    bad = torch.isnan(new_alpha_try) | torch.isnan(refine_mean_try) \
++        | torch.isinf(new_alpha_try) | torch.isinf(refine_mean_try)
++    new_alpha = torch.where(bad, new_alpha.to(new_alpha_try.dtype), new_alpha_try)
++    refine_mean = torch.where(bad, refine_mean.to(refine_mean_try.dtype), refine_mean_try)
++    sum_order_alternating = torch.zeros_like(x) + (new_alpha[:, None] * T + refine_mean[:, None])
++
+     S = S.to(dtype=torch.float32)
+     # loss1_3 = L1loss(x, refine_mean, new_alpha, T)
+     # loss2_3 = L2loss(x, refine_mean, new_alpha, T, S)
+@@ -254,32 +236,13 @@ def atq_aga(x, S=None, logger=None):
+     new_alpha_try = num_alpha / denom  # shape: (M,)
+     refine_mean_try = num_mu / denom        # shape: (M,)
+ 
+-    
+-    if torch.isnan(new_alpha_try).any() or torch.isnan(refine_mean_try).any():
+-        # print("NaN detected!")
+-        # print("new_alpha:", new_alpha)
+-        # print("refine_mean:", refine_mean)
+-        # print("a:", a)
+-        # print("b:", b)
+-        # print("bc (not directly used):", bc)
+-        # print("d:", d)
+-        # print("y1:", y1)
+-        # print("y2:", y2)
+-        # print("denom:", denom)
+-        # print("num_alpha:", num_alpha)
+-        # print("num_mu:", num_mu)
+-        # print("T:", T)
+-        # print("S:", S)
+-        # print("x:", x)
+-        # sys.exit("Exiting due to NaN in new_alpha or refine_mean.")
+-        sum_order_alternating = torch.zeros_like(x) + (new_alpha[:, None] * T + refine_mean[:, None])
+-        
+-    else:
+-        new_alpha = new_alpha_try
+-        refine_mean = refine_mean_try
+-        # T = update_ternary(new_matrix, new_alpha, refine_mean)
+-        sum_order_alternating = torch.zeros_like(x) + (new_alpha[:, None] * T + refine_mean[:, None])
+-        
++    # per-row fallback (see atq): keep ITF solution for degenerate rows
++    bad = torch.isnan(new_alpha_try) | torch.isnan(refine_mean_try) \
++        | torch.isinf(new_alpha_try) | torch.isinf(refine_mean_try)
++    new_alpha = torch.where(bad, new_alpha.to(new_alpha_try.dtype), new_alpha_try)
++    refine_mean = torch.where(bad, refine_mean.to(refine_mean_try.dtype), refine_mean_try)
++    sum_order_alternating = torch.zeros_like(x) + (new_alpha[:, None] * T + refine_mean[:, None])
++
+     # S = S.to(dtype=torch.float32)
+     # loss1_3 = L1loss(x, refine_mean, new_alpha, T)
+     # loss2_3 = L2loss(x, refine_mean, new_alpha, T, S)
+@@ -376,8 +339,9 @@ def solve_closed_form_alpha_mu(B: torch.Tensor, x: torch.Tensor):
+     sum_Bx = (B * x).sum(dim=1)           # (n,)
+     sum_B2 = (B * B).sum(dim=1)           # (n,)
+ 
+-    # denom = sum_B2 - (sum_B ** 2) / d + 1e-8
+-    denom = sum_B2 - (sum_B ** 2) / d
++    # all-zero ternary rows (common for small expert matrices) give denom=0
++    # -> 0/0 = NaN without the epsilon; alpha then degrades to 0, mu to row mean
++    denom = (sum_B2 - (sum_B ** 2) / d).clamp(min=1e-8)
+     alpha = (sum_Bx - (sum_B * sum_x) / d) / denom
+     mu = (sum_x - alpha * sum_B) / d
+     # print(denom)
+diff --git a/quantize.py b/quantize.py
+index 53ef3db..d7d683b 100644
+--- a/quantize.py
++++ b/quantize.py
+@@ -1,4 +1,5 @@
+ import os
++import sys
+ import time
+ 
+ import torch
+@@ -105,8 +106,10 @@ def quant_sequential(model, dataloader, dev):
+     layers[0] = layers[0].to(dev)
+     
+     dtype = next(iter(model.parameters())).dtype
++    # Activation buffers live in CPU RAM (at 70B dims they are ~4.3GB each and
++    # there are three of them); per-sample slices move to GPU inside the loops.
+     inps = torch.zeros(
+-        (args.nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device=dev
++        (args.nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device="cpu"
+     )
+     cache = {"i": 0, "attention_mask": None, "position_ids": None, "position_embeddings": None}
+ 
+@@ -117,14 +120,14 @@ def quant_sequential(model, dataloader, dev):
+             self.attention_type = attention_type
+ 
+         def forward(self, inp, **kwargs):
+-            inps[cache["i"]] = inp
++            inps[cache["i"]] = inp.cpu()
+             cache["i"] += 1
+             cache["attention_mask"] = kwargs["attention_mask"]
+             cache["position_ids"] = kwargs["position_ids"]
+             cache["position_embeddings"] = kwargs.get("position_embeddings", None)
+             raise ValueError
+     if "qwen" in args.model.lower():
+-        attention_type = layers[0].attention_type
++        attention_type = getattr(layers[0], "attention_type", None)
+     else:
+         attention_type = None
+     layers[0] = Catcher(layers[0], attention_type)
+@@ -186,16 +189,56 @@ def quant_sequential(model, dataloader, dev):
+ 
+     logging.info(f"Ternarizing {len(layers)} layers ...")
+ 
++    ckpt_dir = os.environ.get("PT2_LAYER_CKPT_DIR", "")
++    if ckpt_dir:
++        os.makedirs(ckpt_dir, exist_ok=True)
++
+     for i in tqdm(range(len(layers)), desc="Ternarizing layers", unit="layer"):
+         layer = layers[i].to(dev)
+ 
++        # resume support: a finished layer is loaded from its checkpoint and
++        # only re-run forward to propagate activations
++        ckpt_path = os.path.join(ckpt_dir, f"layer_{i}.pt") if ckpt_dir else ""
++        if ckpt_path and os.path.exists(ckpt_path):
++            # order matters: fp reference stream must flow through the ORIGINAL
++            # fp16 weights before they are overwritten by the quantized ckpt
++            for j in range(args.nsamples):
++                fp_inps[j] = layer(fp_inps[j].unsqueeze(0).to(dev), attention_mask=attention_mask, position_ids=position_ids, position_embeddings=position_embeddings)[0].cpu()
++            layer.load_state_dict(torch.load(ckpt_path, map_location=dev))
++            for j in range(args.nsamples):
++                outs[j] = layer(inps[j].unsqueeze(0).to(dev), attention_mask=attention_mask, position_ids=position_ids, position_embeddings=position_embeddings)[0].cpu()
++            layers[i] = layer.cpu()
++            del layer
++            torch.cuda.empty_cache()
++            inps, outs = outs, inps
++            logging.info(f"[resume] layer {i} loaded from checkpoint")
++            continue
++
++        # dev-mode fast exit: don't bother propagating past the last quantized
++        # layer when we only want per-layer timing/error numbers
++        if i >= args.maxlayer and os.environ.get("PT2_STOP_AFTER_MAXLAYER"):
++            logging.info(f"[dev] stopping after layer {args.maxlayer - 1}")
++            break
++
++        # dev-mode layer range: propagate but skip quantization outside range
++        skip_quant = (i < args.minlayer) or (i >= args.maxlayer)
++        if skip_quant:
++            for j in range(args.nsamples):
++                outs[j] = layer(inps[j].unsqueeze(0).to(dev), attention_mask=attention_mask, position_ids=position_ids, position_embeddings=position_embeddings)[0].cpu()
++                fp_inps[j] = layer(fp_inps[j].unsqueeze(0).to(dev), attention_mask=attention_mask, position_ids=position_ids, position_embeddings=position_embeddings)[0].cpu()
++            layers[i] = layer.cpu()
++            del layer
++            torch.cuda.empty_cache()
++            inps, outs = outs, inps
++            continue
++
+         full = find_layers(layer)
+-        
++
+         fp_inputs_cache.add_hook(full)
+         for j in range(args.nsamples):
+-            fp_inps[j] = layer(fp_inps[j].unsqueeze(0), attention_mask=attention_mask, position_ids=position_ids, position_embeddings=position_embeddings)[0]
++            fp_inps[j] = layer(fp_inps[j].unsqueeze(0).to(dev), attention_mask=attention_mask, position_ids=position_ids, position_embeddings=position_embeddings)[0].cpu()
+         fp_inputs_cache.clear_hook()
+-        
++
+         for names in sequential:
+             subset = {n: full[n] for n in names}
+             
+@@ -250,25 +293,40 @@ def quant_sequential(model, dataloader, dev):
+             for name in subset:
+                 handles.append(subset[name].register_forward_hook(add_batch(name)))
+             for j in range(args.nsamples):
+-                outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attention_mask, position_ids=position_ids, position_embeddings=position_embeddings)[0]
++                outs[j] = layer(inps[j].unsqueeze(0).to(dev), attention_mask=attention_mask, position_ids=position_ids, position_embeddings=position_embeddings)[0].cpu()
+             for h in handles:
+                 h.remove()
+ 
+             for name in subset:
+                 logging.debug(f'[layer {i}] quantizing {name}')
+ 
++                # for the very wide down_proj, evict the layer's other weights
++                # to CPU while its Hessian work runs (8GB budget)
++                evict = 'down_proj' in name or 'fc2' in name
++                if evict:
++                    for n2, m2 in full.items():
++                        if n2 != name:
++                            m2.weight.data = m2.weight.data.cpu()
++
+                 info = gptq[name].fasterquant(
+-                    percdamp=args.percdamp, 
++                    percdamp=args.percdamp,
+                     blocksize=args.blocksize,
+                     num_p=args.num_p,
+                     disable_mask=True,
+                 )
+                 gptq[name].free()
+ 
++                if evict:
++                    for n2, m2 in full.items():
++                        if n2 != name:
++                            m2.weight.data = m2.weight.data.to(dev)
++
+         for j in range(args.nsamples):
+-            outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attention_mask, position_ids=position_ids, position_embeddings=position_embeddings)[0]
++            outs[j] = layer(inps[j].unsqueeze(0).to(dev), attention_mask=attention_mask, position_ids=position_ids, position_embeddings=position_embeddings)[0].cpu()
+         fp_inputs_cache.clear_cache()
+ 
++        if ckpt_path:
++            torch.save(layers[i].state_dict(), ckpt_path)
+ 
+         layers[i] = layer.cpu()
+         del layer
+@@ -441,6 +499,9 @@ if __name__ == "__main__":
+         model.save_pretrained(save_file)
+ 
+     from pt2_llm.eval_ppl import opt_eval, llama_eval, qwen_eval
++    if os.environ.get("PT2_SKIP_EVAL"):
++        logging.info("PT2_SKIP_EVAL set - exiting before perplexity eval")
++        sys.exit(0)
+     ppl_results = {}
+     for dataset in ["wikitext2", "c4"]:
+         _, testloader = get_loaders(dataset, seed=args.seed, seqlen=2048, model=args.model)
